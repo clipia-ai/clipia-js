@@ -247,6 +247,267 @@ describe('queue.submit retries', () => {
     expect(() => createClient({ apiKey: API_KEY, maxRetries: 1.5 })).toThrow(TypeError);
     expect(() => createClient({ apiKey: API_KEY, retryDelayMs: -5 })).toThrow(TypeError);
   });
+
+  it('waits a jittered backoff: between half and all of the exponential window', async () => {
+    // Math.random → 1 gives the top of the window (retryDelayMs * 2^attempt):
+    // 20 ms, then 40 ms before the 2nd and 3rd attempts.
+    vi.spyOn(Math, 'random').mockReturnValue(1);
+    const c = createClient({ apiKey: API_KEY, retryDelayMs: 20 });
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse(503, { error: { type: 'api_error', code: 'service_unavailable', message: 'x' } }))
+      .mockResolvedValueOnce(jsonResponse(503, { error: { type: 'api_error', code: 'service_unavailable', message: 'x' } }))
+      .mockResolvedValueOnce(queued());
+
+    const started = Date.now();
+    await c.queue.submit('m', { input: { prompt: 'x' } });
+    const elapsed = Date.now() - started;
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    // ≥ 60 ms of backoff happened (timers are not fake here, so allow slack).
+    expect(elapsed).toBeGreaterThanOrEqual(50);
+
+    // Math.random → 0 is the floor of the window: half of it, never an immediate retry.
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    fetchMock.mockReset();
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse(503, { error: { type: 'api_error', code: 'service_unavailable', message: 'x' } }))
+      .mockResolvedValueOnce(queued());
+    const floorStart = Date.now();
+    await createClient({ apiKey: API_KEY, retryDelayMs: 100 }).queue.submit('m', { input: { prompt: 'x' } });
+    const floorElapsed = Date.now() - floorStart;
+    expect(floorElapsed).toBeGreaterThanOrEqual(45);
+    expect(floorElapsed).toBeLessThan(1_000);
+    vi.restoreAllMocks();
+  });
+
+  describe('409 request_in_progress', () => {
+    const inProgress = () =>
+      jsonResponse(409, {
+        error: { type: 'idempotency_error', code: 'request_in_progress', message: 'request_in_progress' },
+      });
+
+    it('waits for the first attempt with the same key instead of failing', async () => {
+      const c = createClient({ apiKey: API_KEY, retryDelayMs: 1, maxRetries: 1 });
+      fetchMock
+        .mockResolvedValueOnce(inProgress())
+        .mockResolvedValueOnce(inProgress())
+        .mockResolvedValueOnce(inProgress())
+        .mockResolvedValueOnce(queued());
+
+      const res = await c.queue.submit('m', { input: { prompt: 'x' } });
+      expect(res.request_id).toBe('req-s');
+      // More attempts than maxRetries: this wait has its own budget.
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+      const keys = [0, 1, 2, 3].map(
+        (n) => (callArgs(n).init.headers as Record<string, string>)['Idempotency-Key'],
+      );
+      expect(new Set(keys).size).toBe(1);
+    });
+
+    it('a timed-out attempt followed by 409 resolves to the first request', async () => {
+      let calls = 0;
+      fetchMock.mockImplementation((_url, init) => {
+        calls += 1;
+        if (calls === 1) {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+          });
+        }
+        return Promise.resolve(calls === 2 ? inProgress() : queued());
+      });
+      const c = createClient({ apiKey: API_KEY, timeoutMs: 20, retryDelayMs: 1 });
+      const res = await c.queue.submit('m', { input: { prompt: 'x' } });
+      expect(res.request_id).toBe('req-s');
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    });
+
+    it('gives up after the attempt limit and puts the key on the error', async () => {
+      const c = createClient({ apiKey: API_KEY, retryDelayMs: 0 });
+      fetchMock.mockImplementation(async () => inProgress());
+      const err = await c.queue.submit('m', { input: { prompt: 'x' } }).catch((e) => e);
+      expect(err).toBeInstanceOf(ClipiaApiError);
+      expect(err.code).toBe('request_in_progress');
+      const sent = (callArgs(0).init.headers as Record<string, string>)['Idempotency-Key'];
+      expect(err.idempotencyKey).toBe(sent);
+      // One attempt plus MAX_IN_PROGRESS_RETRIES.
+      expect(fetchMock).toHaveBeenCalledTimes(21);
+    });
+
+    it('maxRetries: 0 disables this wait too', async () => {
+      const c = createClient({ apiKey: API_KEY, maxRetries: 0 });
+      fetchMock.mockResolvedValueOnce(inProgress());
+      await expect(
+        c.queue.submit('m', { input: { prompt: 'x' }, idempotencyKey: 'order-42' }),
+      ).rejects.toMatchObject({ code: 'request_in_progress', idempotencyKey: 'order-42' });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('puts the key on any error from submit', async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(402, { error: { type: 'billing_error', code: 'subscription_required', message: 'x' } }),
+    );
+    await expect(
+      client.queue.submit('m', { input: { prompt: 'x' }, idempotencyKey: 'order-7' }),
+    ).rejects.toMatchObject({ code: 'subscription_required', idempotencyKey: 'order-7' });
+  });
+});
+
+describe('request timeout', () => {
+  /** A fetch that never answers until its signal aborts (a stalled socket). */
+  const stalled = () =>
+    fetchMock.mockImplementation(
+      (_url, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          const signal = init?.signal;
+          if (!signal) return;
+          if (signal.aborted) {
+            reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+            return;
+          }
+          signal.addEventListener(
+            'abort',
+            () => reject(signal.reason ?? new DOMException('Aborted', 'AbortError')),
+            { once: true },
+          );
+        }),
+    );
+
+  it('aborts a stalled request after timeoutMs with a request_timeout ClipiaApiError', async () => {
+    stalled();
+    const c = createClient({ apiKey: API_KEY, timeoutMs: 20, maxRetries: 0 });
+    const err = await c.models.list().catch((e) => e);
+    expect(err).toBeInstanceOf(ClipiaApiError);
+    expect(err).toMatchObject({ code: 'request_timeout', type: 'timeout_error', status: 0 });
+    expect(err.message).toBe('Request timed out after 20ms.');
+  });
+
+  it('passes an AbortSignal with a timeout to fetch by default (60 s)', async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { models: [] }));
+    await client.models.list();
+    const signal = (callArgs(0).init as RequestInit).signal;
+    expect(signal).toBeInstanceOf(AbortSignal);
+    expect(signal?.aborted).toBe(false);
+  });
+
+  it('timeoutMs: 0 disables the timeout and passes only the caller signal', async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { models: [] }));
+    const c = createClient({ apiKey: API_KEY, timeoutMs: 0 });
+    const own = new AbortController();
+    await c.models.list(own.signal);
+    expect((callArgs(0).init as RequestInit).signal).toBe(own.signal);
+  });
+
+  it('a caller abort still surfaces as AbortError, not as a timeout', async () => {
+    stalled();
+    const c = createClient({ apiKey: API_KEY, timeoutMs: 10_000, maxRetries: 0 });
+    const own = new AbortController();
+    const pending = c.account.get(own.signal).catch((e) => e);
+    own.abort();
+    const err = await pending;
+    expect(err).toBeInstanceOf(DOMException);
+    expect((err as DOMException).name).toBe('AbortError');
+  });
+
+  it('submit retries a timed-out attempt with the same Idempotency-Key', async () => {
+    let calls = 0;
+    fetchMock.mockImplementation((_url, init) => {
+      calls += 1;
+      if (calls === 1) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+        });
+      }
+      return Promise.resolve(
+        jsonResponse(200, { request_id: 'req-t', status: 'IN_QUEUE', status_url: '', response_url: '' }),
+      );
+    });
+    const c = createClient({ apiKey: API_KEY, timeoutMs: 20, retryDelayMs: 0 });
+    const res = await c.queue.submit('m', { input: { prompt: 'x' } });
+    expect(res.request_id).toBe('req-t');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const k0 = (callArgs(0).init.headers as Record<string, string>)['Idempotency-Key'];
+    const k1 = (callArgs(1).init.headers as Record<string, string>)['Idempotency-Key'];
+    expect(k1).toBe(k0);
+  });
+
+  it.each([
+    ['AbortSignal.timeout()', () => AbortSignal.timeout(5)],
+    [
+      'abort(new Error())',
+      () => {
+        const own = new AbortController();
+        setTimeout(() => own.abort(new Error('stop')), 5);
+        return own.signal;
+      },
+    ],
+  ])('a caller abort is AbortError whatever the reason: %s', async (_name, makeSignal) => {
+    stalled();
+    const c = createClient({ apiKey: API_KEY, timeoutMs: 10_000 });
+    const err = await c.models.list(makeSignal()).catch((e) => e);
+    expect(err).toBeInstanceOf(DOMException);
+    expect((err as DOMException).name).toBe('AbortError');
+  });
+
+  it('a caller abort is AbortError with the timeout disabled too', async () => {
+    stalled();
+    const c = createClient({ apiKey: API_KEY, timeoutMs: 0 });
+    const own = new AbortController();
+    const pending = c.models.list(own.signal).catch((e) => e);
+    own.abort(new Error('stop'));
+    expect(((await pending) as DOMException).name).toBe('AbortError');
+  });
+
+  it('rejects an invalid timeoutMs', () => {
+    for (const timeoutMs of [-1, Number.NaN, 1500.5, 0.1 * 3 * 1000, 2 ** 31, Number.POSITIVE_INFINITY]) {
+      expect(() => createClient({ apiKey: API_KEY, timeoutMs })).toThrow(TypeError);
+    }
+    expect(() => createClient({ apiKey: API_KEY, timeoutMs: 2 ** 31 - 1 })).not.toThrow();
+  });
+
+  describe('runtime without AbortSignal.any or AbortSignal.timeout', () => {
+    const statics = AbortSignal as unknown as { any?: unknown; timeout?: unknown };
+    const realAny = statics.any;
+    const realTimeout = statics.timeout;
+
+    afterEach(() => {
+      statics.any = realAny;
+      statics.timeout = realTimeout;
+    });
+
+    it('still times out through a timer', async () => {
+      statics.any = undefined;
+      statics.timeout = undefined;
+      stalled();
+      const c = createClient({ apiKey: API_KEY, timeoutMs: 20, maxRetries: 0 });
+      await expect(c.models.list()).rejects.toMatchObject({ code: 'request_timeout', status: 0 });
+    });
+
+    it('releases the timer after a normal answer', async () => {
+      statics.any = undefined;
+      statics.timeout = undefined;
+      const clear = vi.spyOn(globalThis, 'clearTimeout');
+      fetchMock.mockResolvedValueOnce(jsonResponse(200, { data: [] }));
+      await createClient({ apiKey: API_KEY, timeoutMs: 10_000 }).models.list();
+      expect(clear).toHaveBeenCalled();
+      clear.mockRestore();
+    });
+
+    it('tells a caller abort from a timeout without AbortSignal.any', async () => {
+      statics.any = undefined;
+      stalled();
+      const c = createClient({ apiKey: API_KEY, timeoutMs: 20, maxRetries: 0 });
+      await expect(c.models.list(new AbortController().signal)).rejects.toMatchObject({
+        code: 'request_timeout',
+      });
+
+      const own = new AbortController();
+      const pending = createClient({ apiKey: API_KEY, timeoutMs: 10_000 })
+        .models.list(own.signal)
+        .catch((e) => e);
+      own.abort();
+      expect(((await pending) as DOMException).name).toBe('AbortError');
+    });
+  });
 });
 
 describe('queue.status', () => {
@@ -400,13 +661,13 @@ describe('subscribe', () => {
         jsonResponse(200, {
           request_id: 'req-f',
           status: 'FAILED',
-          error: { code: 'GENERATION_FAILED', message: 'boom' },
+          error: { code: 'generation_failed', message: 'boom' },
         }),
       );
 
     const out = await client.subscribe('m', { input: { prompt: 'x' }, pollIntervalMs: 1 });
     expect(out.status).toBe('FAILED');
-    expect(out.error?.code).toBe('GENERATION_FAILED');
+    expect(out.error?.code).toBe('generation_failed');
   });
 
   it('stops polling on terminal CANCELED (regression: subscribe must not hang)', async () => {
@@ -484,6 +745,138 @@ describe('subscribe', () => {
     expect(err.status).toBe(404);
     // submit + single failing status (no retry) = 2 calls.
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('retries a transient failure of the final result read', async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        jsonResponse(200, { request_id: 'req-z', status: 'IN_QUEUE', status_url: '', response_url: '' }),
+      )
+      .mockResolvedValueOnce(jsonResponse(200, { request_id: 'req-z', status: 'COMPLETED' }))
+      .mockResolvedValueOnce(
+        jsonResponse(503, { error: { type: 'api_error', code: 'service_unavailable', message: 'x' } }),
+      )
+      .mockResolvedValueOnce(jsonResponse(200, { request_id: 'req-z', status: 'COMPLETED', output: {} }));
+
+    const out = await client.subscribe('m', { input: { prompt: 'x' }, pollIntervalMs: 1 });
+    expect(out.status).toBe('COMPLETED');
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
+
+  it('errors after a successful submit carry the requestId', async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        jsonResponse(200, { request_id: 'req-y', status: 'IN_QUEUE', status_url: '', response_url: '' }),
+      )
+      .mockResolvedValueOnce(jsonResponse(200, { request_id: 'req-y', status: 'COMPLETED' }))
+      .mockImplementation(async () =>
+        jsonResponse(500, { error: { type: 'api_error', code: 'internal_error', message: 'x' } }),
+      );
+
+    const fromResult = await client
+      .subscribe('m', { input: { prompt: 'x' }, pollIntervalMs: 1 })
+      .catch((e) => e);
+    expect(fromResult).toMatchObject({ status: 500, requestId: 'req-y' });
+
+    fetchMock.mockReset();
+    fetchMock
+      .mockResolvedValueOnce(
+        jsonResponse(200, { request_id: 'req-x', status: 'IN_QUEUE', status_url: '', response_url: '' }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(402, { error: { type: 'billing_error', code: 'insufficient_quota', message: 'x' } }),
+      );
+    const fromStatus = await client
+      .subscribe('m', { input: { prompt: 'x' }, pollIntervalMs: 1 })
+      .catch((e) => e);
+    expect(fromStatus).toMatchObject({ status: 402, requestId: 'req-x' });
+  });
+
+  it('a 429 with Retry-After does not use up the poll retries', async () => {
+    const paced = () =>
+      new Response(
+        JSON.stringify({ error: { type: 'rate_limit_error', code: 'rate_limit_exceeded', message: 'x' } }),
+        { status: 429, headers: { 'Content-Type': 'application/json', 'Retry-After': '0' } },
+      );
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(200, { request_id: 'req-p', status: 'IN_QUEUE', status_url: '', response_url: '' }),
+    );
+    // More in a row than MAX_POLL_RETRIES (4).
+    for (let i = 0; i < 8; i += 1) fetchMock.mockResolvedValueOnce(paced());
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse(200, { request_id: 'req-p', status: 'COMPLETED' }))
+      .mockResolvedValueOnce(jsonResponse(200, { request_id: 'req-p', status: 'COMPLETED', output: {} }));
+
+    const out = await client.subscribe('m', { input: { prompt: 'x' }, pollIntervalMs: 1 });
+    expect(out.status).toBe('COMPLETED');
+    expect(fetchMock).toHaveBeenCalledTimes(11);
+  });
+
+  it('a 429 without Retry-After still counts as a failure', async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        jsonResponse(200, { request_id: 'req-q', status: 'IN_QUEUE', status_url: '', response_url: '' }),
+      )
+      .mockImplementation(async () =>
+        jsonResponse(429, { error: { type: 'rate_limit_error', code: 'rate_limit_exceeded', message: 'x' } }),
+      );
+    const err = await client
+      .subscribe('m', { input: { prompt: 'x' }, pollIntervalMs: 1, timeoutMs: 60_000 })
+      .catch((e) => e);
+    expect(err).toMatchObject({ status: 429, requestId: 'req-q' });
+    expect(fetchMock).toHaveBeenCalledTimes(6);
+  });
+
+  it('the deadline bounds a pause the server asked for', async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        jsonResponse(200, { request_id: 'req-d', status: 'IN_QUEUE', status_url: '', response_url: '' }),
+      )
+      .mockImplementation(
+        async () =>
+          new Response(
+            JSON.stringify({ error: { type: 'rate_limit_error', code: 'rate_limit_exceeded', message: 'x' } }),
+            { status: 429, headers: { 'Content-Type': 'application/json', 'Retry-After': '30' } },
+          ),
+      );
+
+    const started = Date.now();
+    const err = await client
+      .subscribe('m', { input: { prompt: 'x' }, pollIntervalMs: 1, timeoutMs: 50 })
+      .catch((e) => e);
+    expect(err).toMatchObject({ code: 'subscribe_timeout', requestId: 'req-d' });
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+
+  it('the deadline bounds the pause between polls', async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        jsonResponse(200, { request_id: 'req-i', status: 'IN_QUEUE', status_url: '', response_url: '' }),
+      )
+      .mockImplementation(async () =>
+        jsonResponse(200, { request_id: 'req-i', status: 'IN_PROGRESS', progress: 10 }),
+      );
+
+    const started = Date.now();
+    await expect(
+      client.subscribe('m', { input: { prompt: 'x' }, pollIntervalMs: 30_000, timeoutMs: 50 }),
+    ).rejects.toMatchObject({ code: 'subscribe_timeout', requestId: 'req-i' });
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+
+  it('reads a finished result even if the deadline has just passed', async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        jsonResponse(200, { request_id: 'req-l', status: 'IN_QUEUE', status_url: '', response_url: '' }),
+      )
+      .mockImplementationOnce(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        return jsonResponse(200, { request_id: 'req-l', status: 'COMPLETED' });
+      })
+      .mockResolvedValueOnce(jsonResponse(200, { request_id: 'req-l', status: 'COMPLETED', output: {} }));
+
+    const out = await client.subscribe('m', { input: { prompt: 'x' }, pollIntervalMs: 1, timeoutMs: 5 });
+    expect(out.status).toBe('COMPLETED');
   });
 
   it('throws a subscribe_timeout ClipiaApiError when the deadline passes', async () => {

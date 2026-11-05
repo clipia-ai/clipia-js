@@ -1,5 +1,37 @@
 # Changelog — clipia-ai (TypeScript)
 
+## 1.6.0 — Unreleased
+
+- Every HTTP request now has a timeout: `timeoutMs` in `createClient({...})`, an
+  integer from `0` to `2147483647`, default `60_000` (60 s for connect, headers
+  and body together), `0` disables it. A stalled request surfaces as
+  `ClipiaApiError` with `code: 'request_timeout'` (`type: 'timeout_error'`,
+  `status: 0`); `queue.submit` / `subscribe` treat it as transient and retry
+  under the usual rules with the same `Idempotency-Key`. Runtimes without
+  `AbortSignal.timeout` get the same behaviour from a timer.
+- `queue.submit` waits out `409 request_in_progress` (an earlier attempt of the
+  call, one that timed out for example, is still being processed): up to 60 s
+  with the same `Idempotency-Key`, outside the `maxRetries` budget.
+  `maxRetries: 0` disables this wait too.
+- `ClipiaApiError` gained `idempotencyKey` (every error from `queue.submit` /
+  `subscribe` while submitting: the job may already be running, repeat with this
+  key instead of creating a second one) and `requestId` (every error `subscribe`
+  raises after a successful submit).
+- `subscribe`: the final `queue.result` read retries transient failures like a
+  status poll; a `429` with `Retry-After` no longer uses up the consecutive
+  failure budget; no pause outlasts the `timeoutMs` deadline, including one the
+  server asked for.
+- A caller's `signal` always surfaces as `AbortError`, whatever reason it was
+  aborted with (`AbortSignal.timeout()`, `abort(new Error(...))`). It used to
+  read as a retryable `network_error`.
+- Retry backoff uses jitter with a floor: the wait before a retry of `submit` and
+  before a retry of a transient polling error is a uniform random value between
+  half and all of `min(base * 2 ** attempt, 30 000)` instead of the exact
+  exponential value, so clients that failed together no longer retry together.
+  `Retry-After` still wins when the server sends it.
+- Types: `queue_position` on `SubmitResponse` / `StatusResponse` marked
+  `@deprecated` — the API always returns `0`; rely on `status` / `progress`.
+
 ## 1.5.0 — 2026-10-13
 
 - Types: `InputWarning` and `warnings?: InputWarning[]` on `SubmitResponse` and

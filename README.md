@@ -179,16 +179,46 @@ console.log(track.output?.audio?.url);
 
 Every `queue.submit` / `subscribe` call generates one `Idempotency-Key`
 (UUID v4) and sends the same key on every internal retry of that call —
-network errors, `429` (`Retry-After` is honored), `500`, `502`, `503`, `504`.
-The server resolves a repeated key with the same body to the same
+network errors, timeouts, `429` (`Retry-After` is honored), `500`, `502`, `503`,
+`504`. The server resolves a repeated key with the same body to the same
 `request_id`, so a blip can never enqueue or charge twice. `maxRetries`
-(default `2`) and `retryDelayMs` (default `500`, capped exponential backoff)
-are set on `createClient`; `maxRetries: 0` disables submit retries.
+(default `2`) and `retryDelayMs` (default `500`) are set on `createClient`;
+`maxRetries: 0` disables submit retries. The wait before a retry is a uniform
+random value between half and all of `min(retryDelayMs * 2 ** attempt, 30 000)`
+(capped exponential backoff with jitter), unless the server sent `Retry-After`.
+
+If an earlier attempt of the call is still being processed, the server answers
+`409 request_in_progress`. The SDK waits that out for up to 60 s with the same
+key, outside the `maxRetries` budget.
 
 Pass your own `idempotencyKey` (for example your order id) when _your_
 application may call `submit` twice for the same job — both calls then return
 the same request. Keys are remembered for 24 hours; the same key with a
 different body yields `409 idempotency_key_reuse`.
+
+Every error from submitting carries the key in `err.idempotencyKey`. The job may
+already be running and charged, so repeat the call with this key: a call without
+it generates a new key and creates a second job.
+
+## Timeouts
+
+Every HTTP request is aborted after `timeoutMs` (default `60_000` — 60 s for
+connect, headers and body together; `0` disables it). A stalled request
+surfaces as a `ClipiaApiError` with `code: "request_timeout"`
+(`type: "timeout_error"`, `status: 0`); `queue.submit` and `subscribe` retry it
+like any other transient failure, other calls surface it. Pass your own `signal`
+to cancel a call earlier: it is combined with the timeout and always rejects with
+`AbortError`.
+
+The separate `timeoutMs` of `subscribe` (default `600_000`) bounds the wait for a
+result: no pause outlasts it, though a request in flight can overrun it by the
+client's own `timeoutMs`. Errors `subscribe` raises after a successful submit
+carry `err.requestId`: the job keeps running, read it later with `queue.status`
+and `queue.result`.
+
+```ts
+const clipia = createClient({ apiKey: process.env.CLIPIA_KEY!, timeoutMs: 30_000 });
+```
 
 ## Webhooks
 
@@ -239,7 +269,7 @@ try {
   if (err instanceof ClipiaApiError) {
     console.error(err.status); // 402
     console.error(err.code); // 'insufficient_credits'
-    console.error(err.type); // 'invalid_request_error'
+    console.error(err.type); // 'billing_error'
     console.error(err.message);
   }
 }
@@ -250,10 +280,11 @@ try {
 | 400  | `invalid_request` / `webhook_url_invalid`       | invalid body/params, unsafe webhook URL                    |
 | 401  | `invalid_api_key`                               | missing/invalid/revoked key                                |
 | 402  | `insufficient_credits`                          | not enough credits — top up                                |
-| 402  | `subscription_required`                         | credits frozen until an active plan — top-up does not help |
+| 402  | `subscription_required`                         | an active subscription is required — top-up does not help |
+| 402  | `insufficient_quota`                            | the request doesn't fit the key's budget                   |
 | 403  | `insufficient_scope`                            | key lacks the required scope                               |
 | 404  | `not_found` / `model_not_found`                 | unknown `request_id` / model                               |
-| 409  | `idempotency_key_reuse` / `request_in_progress` | idempotency conflict                                       |
+| 409  | `idempotency_key_reuse` / `request_in_progress` | key reused with another body / first attempt still running |
 | 422  | `model_input_invalid`                           | params don't match the model                               |
 | 429  | `rate_limit_exceeded`                           | requests-per-minute limit hit (`Retry-After`)              |
 | 429  | `concurrency_limit_exceeded`                    | too many generations in flight (`Retry-After`)             |
@@ -264,7 +295,8 @@ try {
 the SDK exposes the parsed header as `err.retryAfterMs`.
 
 Network/connection failures throw `ClipiaApiError` with `status: 0` and
-`code: 'network_error'`.
+`code: 'network_error'`; a request over the client's `timeoutMs` throws it with
+`status: 0` and `code: 'request_timeout'`.
 
 ## CLI
 
@@ -310,7 +342,7 @@ import {
   VERSION,
 } from 'clipia-ai';
 
-const clipia = createClient({ apiKey, baseUrl?, fetch?, maxRetries?, retryDelayMs? });
+const clipia = createClient({ apiKey, baseUrl?, fetch?, maxRetries?, retryDelayMs?, timeoutMs? });
 
 clipia.queue.submit(model, { input, webhookUrl?, idempotencyKey?, signal? });
 clipia.queue.status(requestId, signal?);

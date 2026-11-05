@@ -89,6 +89,10 @@ export interface InputWarning {
 export interface SubmitResponse {
   request_id: string;
   status: GenerationStatus;
+  /**
+   * @deprecated Always `0`: the queue position is not computed. Kept for
+   * compatibility; poll `status` / `progress` instead.
+   */
   queue_position?: number;
   status_url: string;
   response_url: string;
@@ -105,6 +109,10 @@ export interface SubmitResponse {
 export interface StatusResponse {
   request_id: string;
   status: GenerationStatus;
+  /**
+   * @deprecated Always `0` (or `null`): the queue position is not computed.
+   * Kept for compatibility; rely on `status` and `progress` instead.
+   */
   queue_position?: number | null;
   /** Progress 0–100 while `IN_PROGRESS`. */
   progress?: number;
@@ -392,6 +400,10 @@ export interface SubscribeOptions extends SubmitOptions {
   onQueueUpdate?: (status: StatusResponse) => void;
   /** Poll interval in milliseconds. Default 1000. */
   pollIntervalMs?: number;
-  /** Maximum time to wait for a terminal status, in ms. Default 600000. */
+  /**
+   * Maximum time to wait for a terminal status, in ms: no pause outlasts it,
+   * though a request in flight can overrun it by the client's own `timeoutMs`.
+   * Default 600000.
+   */
   timeoutMs?: number;
 }

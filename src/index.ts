@@ -32,6 +32,7 @@ import type {
   SubscribeOptions,
 } from './types.js';
 import { TERMINAL_STATUSES } from './types.js';
+import { jitteredBackoff } from './backoff.js';
 
 export * from './types.js';
 export { verifyWebhookSignature } from './webhook.js';
@@ -43,9 +44,13 @@ export type {
 const DEFAULT_BASE_URL = 'https://api.clipia.ai';
 const DEFAULT_POLL_INTERVAL_MS = 1000;
 const DEFAULT_TIMEOUT_MS = 600_000;
+/** Default per-request timeout (`ClientConfig.timeoutMs`). */
+const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
+/** Largest delay a JS timer can hold (2^31 - 1 ms); anything above fires at once. */
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
 /** SDK version — keep in sync with package.json. */
-export const VERSION = '1.5.0';
+export const VERSION = '1.6.0';
 const USER_AGENT = `clipia-sdk-js/${VERSION}`;
 
 /** Configuration for {@link createClient}. */
@@ -58,18 +63,32 @@ export interface ClientConfig {
   fetch?: typeof fetch;
   /**
    * How many times `queue.submit` (and therefore `subscribe`) retries a
-   * transient failure — network error, `429`, `500`, `502`, `503`, `504` —
-   * before surfacing it. Every attempt of one call reuses the same
+   * transient failure — network error, timeout, `429`, `500`, `502`, `503`,
+   * `504` — before surfacing it. Every attempt of one call reuses the same
    * `Idempotency-Key`, so a retry can never enqueue or charge twice.
-   * Default `2`; set `0` to disable.
+   * `409 request_in_progress` (the first attempt is still being processed) has
+   * its own wait of up to 60 s and does not use this budget.
+   * Default `2`; `0` disables every retry of `queue.submit`.
    */
   maxRetries?: number;
   /**
-   * Base delay in milliseconds for the capped exponential backoff between
-   * submit retries (`delay = min(retryDelayMs * 2 ** attempt, 30 000)`), used
-   * only when the server did not send `Retry-After`. Default `500`.
+   * Base delay in milliseconds of the backoff between submit retries, used
+   * only when the server did not send `Retry-After`. The wait is a uniform
+   * random value between half and all of
+   * `min(retryDelayMs * 2 ** attempt, 30 000)`, so clients that failed together
+   * do not retry together. Default `500`.
    */
   retryDelayMs?: number;
+  /**
+   * Timeout of one HTTP request in milliseconds — connect, response headers
+   * and body together. A request that exceeds it is aborted and surfaces as a
+   * `ClipiaApiError` with `code: 'request_timeout'` (`status: 0`); `submit`
+   * and `subscribe` treat it as transient and retry under their usual rules
+   * (same `Idempotency-Key`). Combined with a caller's `signal` when one is
+   * passed. An integer from `0` to `2147483647`; default `60_000`, `0` disables
+   * the timeout.
+   */
+  timeoutMs?: number;
 }
 
 /**
@@ -85,6 +104,19 @@ export class ClipiaApiError extends Error {
    * (typically on `429`/`503`). Used by `subscribe` to pace transient retries.
    */
   readonly retryAfterMs?: number;
+  /**
+   * `Idempotency-Key` of the failed `queue.submit` / `subscribe` call, set on
+   * every error from submitting. The work may already be running and charged:
+   * repeat the call with this key to get the same `request_id`, because a call
+   * without it generates a new key and creates a second job.
+   */
+  idempotencyKey?: string;
+  /**
+   * `request_id` of the job, set on errors `subscribe` raises after a successful
+   * submit. The job keeps running: read it later with `queue.status` /
+   * `queue.result`.
+   */
+  requestId?: string;
 
   constructor(params: {
     status: number;
@@ -108,6 +140,16 @@ export class ClipiaApiError extends Error {
 const TRANSIENT_STATUSES = new Set([429, 500, 502, 503, 504]);
 /** Max consecutive transient failures tolerated per poll before giving up. */
 const MAX_POLL_RETRIES = 4;
+/**
+ * How long `queue.submit` keeps repeating `409 request_in_progress`. The server
+ * answers a POST within 60 s (longer requests are cut at the edge), so after
+ * this window the first attempt has either finished or died.
+ */
+const IN_PROGRESS_RETRY_WINDOW_MS = 60_000;
+/** Upper bound of the wait between `request_in_progress` retries. */
+const MAX_IN_PROGRESS_BACKOFF_MS = 5_000;
+/** Attempt limit of the same wait, for a base delay of zero. */
+const MAX_IN_PROGRESS_RETRIES = 20;
 /** Default number of transient retries for `queue.submit` (same Idempotency-Key). */
 const DEFAULT_SUBMIT_RETRIES = 2;
 /** Base delay of the submit retry backoff when no `Retry-After` was sent. */
@@ -137,8 +179,74 @@ function parseRetryAfter(value: string | null): number | undefined {
 function isRetryablePollError(err: unknown): err is ClipiaApiError {
   return (
     err instanceof ClipiaApiError &&
-    (err.code === 'network_error' || TRANSIENT_STATUSES.has(err.status))
+    (err.code === 'network_error' ||
+      err.code === 'request_timeout' ||
+      TRANSIENT_STATUSES.has(err.status))
   );
+}
+
+/** The answer to a repeated key while the first attempt is still processed. */
+function isRequestInProgress(err: unknown): err is ClipiaApiError {
+  return (
+    err instanceof ClipiaApiError && err.status === 409 && err.code === 'request_in_progress'
+  );
+}
+
+/**
+ * A signal that aborts after `timeoutMs`. Runtimes without `AbortSignal.timeout`
+ * (the README allows older ones with a custom `fetch`) get the same behaviour
+ * from a timer; `cancel` releases it once the request is over.
+ */
+function createTimeoutSignal(timeoutMs: number): { signal: AbortSignal; cancel: () => void } {
+  const native = (AbortSignal as { timeout?: (ms: number) => AbortSignal }).timeout;
+  if (typeof native === 'function') {
+    return { signal: native.call(AbortSignal, timeoutMs), cancel: () => {} };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  // Node keeps the process alive for a pending timer; the request itself must decide that.
+  (timer as { unref?: () => void }).unref?.();
+  return { signal: controller.signal, cancel: () => clearTimeout(timer) };
+}
+
+/**
+ * A request signal that fires on the caller's `signal` *or* after `timeoutMs`.
+ * `timedOut()` tells the two apart after the fact: a caller's abort must
+ * surface as the native `AbortError`, a timeout as a retryable
+ * `ClipiaApiError`.
+ */
+function withTimeout(
+  userSignal: AbortSignal | undefined,
+  timeoutMs: number,
+): { signal: AbortSignal | undefined; timedOut: () => boolean; cleanup: () => void } {
+  if (!(timeoutMs > 0)) {
+    return { signal: userSignal, timedOut: () => false, cleanup: () => {} };
+  }
+  const timeout = createTimeoutSignal(timeoutMs);
+  const timeoutSignal = timeout.signal;
+  const timedOut = () => timeoutSignal.aborted && !userSignal?.aborted;
+  if (!userSignal) {
+    return { signal: timeoutSignal, timedOut, cleanup: timeout.cancel };
+  }
+  const any = (AbortSignal as { any?: (signals: AbortSignal[]) => AbortSignal }).any;
+  if (typeof any === 'function') {
+    return { signal: any([userSignal, timeoutSignal]), timedOut, cleanup: timeout.cancel };
+  }
+  // Node 18 has no AbortSignal.any: compose the two signals by hand.
+  const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  if (userSignal.aborted || timeoutSignal.aborted) controller.abort();
+  userSignal.addEventListener('abort', onAbort, { once: true });
+  timeoutSignal.addEventListener('abort', onAbort, { once: true });
+  return {
+    signal: controller.signal,
+    timedOut,
+    cleanup: () => {
+      timeout.cancel();
+      userSignal.removeEventListener('abort', onAbort);
+      timeoutSignal.removeEventListener('abort', onAbort);
+    },
+  };
 }
 
 /** Generate a RFC-4122 v4 UUID without runtime dependencies. */
@@ -248,6 +356,14 @@ export function createClient(config: ClientConfig): ClipiaClient {
   if (!Number.isFinite(retryDelayMs) || retryDelayMs < 0) {
     throw new TypeError('createClient: `retryDelayMs` must be a non-negative number.');
   }
+  const timeoutMs = config.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+  // Stricter than "a number": `AbortSignal.timeout` throws on a fraction, and a
+  // timer fires at once on a delay it cannot hold.
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > MAX_TIMER_DELAY_MS) {
+    throw new TypeError(
+      `createClient: \`timeoutMs\` must be an integer from 0 to ${MAX_TIMER_DELAY_MS}.`,
+    );
+  }
   const fetchImpl = config.fetch ?? globalThis.fetch;
   if (typeof fetchImpl !== 'function') {
     throw new TypeError(
@@ -278,15 +394,24 @@ export function createClient(config: ClientConfig): ClipiaClient {
       body = JSON.stringify(init.body);
     }
 
-    let response: Response;
-    try {
-      response = await fetchImpl(`${baseUrl}${path}`, {
-        method: init.method,
-        headers,
-        body,
-        signal: init.signal,
-      });
-    } catch (err) {
+    const timer = withTimeout(init.signal, timeoutMs);
+    const fail: (err: unknown) => never = (err) => {
+      // A caller's abort is always `AbortError`, whatever reason the signal
+      // carries (`AbortSignal.timeout()`, `abort(new Error(...))`): fetch rejects
+      // with that reason, and it must not read as a retryable network failure.
+      if (init.signal?.aborted) {
+        throw err instanceof DOMException && err.name === 'AbortError'
+          ? err
+          : new DOMException('Aborted', 'AbortError');
+      }
+      if (timer.timedOut()) {
+        throw new ClipiaApiError({
+          status: 0,
+          code: 'request_timeout',
+          type: 'timeout_error',
+          message: `Request timed out after ${timeoutMs}ms.`,
+        });
+      }
       if (err instanceof DOMException && err.name === 'AbortError') throw err;
       // Do not embed the request path/baseUrl in the message — it can leak
       // internal URL structure when a custom baseUrl is configured.
@@ -298,10 +423,27 @@ export function createClient(config: ClientConfig): ClipiaClient {
           err instanceof Error ? err.message : String(err)
         }`,
       });
+    };
+
+    let response: Response;
+    let text: string;
+    try {
+      response = await fetchImpl(`${baseUrl}${path}`, {
+        method: init.method,
+        headers,
+        body,
+        signal: timer.signal,
+      });
+      // The body is part of the same budget: a server that answers headers and
+      // then stalls must not hang the call either.
+      text = await response.text();
+    } catch (err) {
+      fail(err);
+    } finally {
+      timer.cleanup();
     }
 
     const accept = init.acceptStatuses ?? [];
-    const text = await response.text();
     let parsed: unknown;
     if (text) {
       try {
@@ -338,7 +480,10 @@ export function createClient(config: ClientConfig): ClipiaClient {
       const body: Record<string, unknown> = { input: options.input };
       if (options.webhookUrl) body.webhook_url = options.webhookUrl;
 
-      for (let attempt = 0; ; attempt += 1) {
+      let attempt = 0;
+      let inProgressAttempt = 0;
+      let inProgressSince: number | undefined;
+      for (;;) {
         try {
           const { data } = await request<SubmitResponse>(
             `/v1/models/${encodeURIComponent(model)}`,
@@ -351,8 +496,30 @@ export function createClient(config: ClientConfig): ClipiaClient {
           );
           return data;
         } catch (err) {
+          // The caller's only way to reach this job again is this key.
+          if (err instanceof ClipiaApiError) err.idempotencyKey = idempotencyKey;
+
+          // An earlier attempt of this call (one that timed out, say) is still
+          // being processed. It is not a failure and has its own wait: giving up
+          // here would leave a running, charged job without a `request_id`.
+          if (isRequestInProgress(err)) {
+            inProgressSince ??= Date.now();
+            if (
+              maxRetries === 0 ||
+              inProgressAttempt >= MAX_IN_PROGRESS_RETRIES ||
+              Date.now() - inProgressSince >= IN_PROGRESS_RETRY_WINDOW_MS
+            ) {
+              throw err;
+            }
+            const wait = jitteredBackoff(retryDelayMs, inProgressAttempt, MAX_IN_PROGRESS_BACKOFF_MS);
+            inProgressAttempt += 1;
+            await sleep(err.retryAfterMs ?? wait, options.signal);
+            continue;
+          }
+
           if (!isRetryablePollError(err) || attempt >= maxRetries) throw err;
-          const backoff = Math.min(retryDelayMs * 2 ** attempt, MAX_BACKOFF_MS);
+          const backoff = jitteredBackoff(retryDelayMs, attempt, MAX_BACKOFF_MS);
+          attempt += 1;
           await sleep(err.retryAfterMs ?? backoff, options.signal);
         }
       }
@@ -385,7 +552,7 @@ export function createClient(config: ClientConfig): ClipiaClient {
     options: SubscribeOptions,
   ): Promise<ResultResponse> {
     const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
-    const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    const waitTimeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const signal = options.signal;
 
     const submitted = await queue.submit(model, {
@@ -396,7 +563,7 @@ export function createClient(config: ClientConfig): ClipiaClient {
     });
 
     const requestId = submitted.request_id;
-    const deadline = Date.now() + timeoutMs;
+    const deadline = Date.now() + waitTimeoutMs;
 
     // Surface the initial enqueue state through the callback too.
     options.onQueueUpdate?.({
@@ -405,49 +572,63 @@ export function createClient(config: ClientConfig): ClipiaClient {
       queue_position: submitted.queue_position ?? null,
     });
 
-    // Number of consecutive transient failures seen so far while polling. A
-    // single 5xx/429/network blip on an in-flight request must NOT lose the
-    // request_id — retry a bounded number of times (capped backoff, honoring
-    // Retry-After) before surfacing the error.
+    const throwIfPastDeadline = (): void => {
+      if (Date.now() < deadline) return;
+      const timeoutError = new ClipiaApiError({
+        status: 0,
+        code: 'subscribe_timeout',
+        type: 'timeout_error',
+        message: `subscribe: timed out after ${waitTimeoutMs}ms waiting for request ${requestId}.`,
+      });
+      timeoutError.requestId = requestId;
+      throw timeoutError;
+    };
+    // No pause outlasts the deadline, not even one the server asked for.
+    const pause = (ms: number): Promise<void> =>
+      sleep(Math.min(ms, Math.max(0, deadline - Date.now())), signal);
+
+    // Number of consecutive transient failures seen so far. A single
+    // 5xx/429/network blip on an in-flight request must NOT lose the request_id,
+    // and neither may one on the final read of a finished, charged result: both
+    // retry a bounded number of times (capped backoff, honoring Retry-After)
+    // before surfacing the error, and the error carries the `requestId`.
     let transientFailures = 0;
+    const withPollRetry = async <T>(call: () => Promise<T>): Promise<T> => {
+      for (;;) {
+        try {
+          const value = await call();
+          transientFailures = 0;
+          return value;
+        } catch (err) {
+          if (err instanceof ClipiaApiError) err.requestId = requestId;
+          if (!isRetryablePollError(err)) throw err;
+          // A 429 with Retry-After is the server pacing us, not a failure: it
+          // must not use up the retries meant for an outage. The deadline still
+          // bounds how long this can go on.
+          const paced = err.status === 429 && err.retryAfterMs !== undefined;
+          if (!paced) {
+            if (transientFailures >= MAX_POLL_RETRIES) throw err;
+            transientFailures += 1;
+          }
+          const backoff = jitteredBackoff(pollIntervalMs, transientFailures, MAX_BACKOFF_MS);
+          await pause(err.retryAfterMs ?? backoff);
+          throwIfPastDeadline();
+        }
+      }
+    };
 
     for (;;) {
-      if (Date.now() >= deadline) {
-        throw new ClipiaApiError({
-          status: 0,
-          code: 'subscribe_timeout',
-          type: 'timeout_error',
-          message: `subscribe: timed out after ${timeoutMs}ms waiting for request ${requestId}.`,
-        });
-      }
+      throwIfPastDeadline();
 
-      let status: StatusResponse;
-      try {
-        status = await queue.status(requestId, signal);
-        transientFailures = 0;
-      } catch (err) {
-        if (!isRetryablePollError(err) || transientFailures >= MAX_POLL_RETRIES) {
-          throw err;
-        }
-        transientFailures += 1;
-        // Capped exponential backoff (base = pollInterval), unless the server
-        // told us exactly how long to wait via Retry-After.
-        const backoff = Math.min(
-          pollIntervalMs * 2 ** transientFailures,
-          MAX_BACKOFF_MS,
-        );
-        const waitMs = err.retryAfterMs ?? backoff;
-        await sleep(waitMs, signal);
-        continue;
-      }
+      const status = await withPollRetry(() => queue.status(requestId, signal));
 
       options.onQueueUpdate?.(status);
 
       if ((TERMINAL_STATUSES as readonly string[]).includes(status.status)) {
-        return queue.result(requestId, signal);
+        return withPollRetry(() => queue.result(requestId, signal));
       }
 
-      await sleep(pollIntervalMs, signal);
+      await pause(pollIntervalMs);
     }
   }
 
