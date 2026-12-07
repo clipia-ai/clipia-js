@@ -277,13 +277,13 @@ try {
 
 | HTTP | `code`                                          | Meaning                                                    |
 | ---- | ----------------------------------------------- | ---------------------------------------------------------- |
-| 400  | `invalid_request` / `webhook_url_invalid`       | invalid body/params, unsafe webhook URL                    |
+| 400  | `invalid_request`                               | invalid body/params; the reason (e.g. `webhook_url_invalid`) is in `err.message` |
 | 401  | `invalid_api_key`                               | missing/invalid/revoked key                                |
 | 402  | `insufficient_credits`                          | not enough credits — top up                                |
 | 402  | `subscription_required`                         | an active subscription is required — top-up does not help |
 | 402  | `insufficient_quota`                            | the request doesn't fit the key's budget                   |
 | 403  | `insufficient_scope`                            | key lacks the required scope                               |
-| 404  | `not_found` / `model_not_found`                 | unknown `request_id` / model                               |
+| 404  | `not_found`                                     | unknown `request_id` / model; `err.message` says which     |
 | 409  | `idempotency_key_reuse` / `request_in_progress` | key reused with another body / first attempt still running |
 | 422  | `model_input_invalid`                           | params don't match the model                               |
 | 429  | `rate_limit_exceeded`                           | requests-per-minute limit hit (`Retry-After`)              |

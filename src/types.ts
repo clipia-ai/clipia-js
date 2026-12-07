@@ -366,6 +366,11 @@ export type ApiErrorType =
  * Machine-readable error codes (`error.code`). `concurrency_limit_exceeded`
  * and `rate_limit_exceeded` arrive as HTTP 429 with a `Retry-After` header;
  * `subscription_required` is a 402 that topping up does NOT fix.
+ *
+ * The generation REST API does not send `model_not_found` or
+ * `webhook_url_invalid` as `code`: an unknown model is `404 not_found` and an
+ * unsafe webhook URL is `400 invalid_request`, with those strings in
+ * `message`. Both members stay in the union for backward compatibility.
  */
 export type ApiErrorCode =
   | "invalid_request"
