@@ -169,7 +169,7 @@ const speech = await clipia.subscribe("gemini-3-1-flash-tts", {
 console.log(speech.output?.audio?.url); // audio file on media.clipia.ai; container is in audio.format
 
 // Music from a description.
-const track = await clipia.subscribe("suno-music", {
+const track = await clipia.subscribe("suno-v6", {
   input: { prompt: "calm piano, warm strings, no vocals", instrumental: true },
 });
 console.log(track.output?.audio?.url);
