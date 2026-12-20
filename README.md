@@ -27,7 +27,8 @@ custom `fetch` implementation via `createClient({ apiKey, fetch })`.
 
 ## Authentication
 
-Create an API key in the Clipia Developer Console (`clipia.ai/developer`, API keys tab). The key is
+Create an API key in the API keys section of the Clipia Developer Console
+(`clipia.ai/developer/keys`). The key is
 shown once. It is sent as `Authorization: Bearer <apiKey>` and is a
 **server-side secret** — never ship it in a browser or mobile app.
 
