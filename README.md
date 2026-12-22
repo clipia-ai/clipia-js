@@ -74,6 +74,7 @@ const job = await clipia.queue.submit("nano-banana-2", {
   input: { prompt: "a red panda coding at night" },
   webhookUrl: "https://your-server.com/clipia/webhook", // optional
   // idempotencyKey: 'order-42', // optional: make YOUR re-runs resolve to the same request
+  // maxCredits: 50, // optional: refuse (402 cost_exceeds_limit) if the run costs more
 });
 
 const status = await clipia.queue.status(job.request_id);
@@ -90,6 +91,22 @@ if (result.pending) {
 > A generation cannot be canceled: credits are reserved the moment it starts
 > and the underlying compute cannot be interrupted. Submit deliberately — and
 > use a `clipia_test_…` sandbox key while iterating.
+
+### Your generations
+
+`queue.list` pages through the account's generations, newest first
+(`GET /v1/requests`, needs the `read` scope that keys have by default). Each
+entry has the `queue.result` fields plus `media_kind`, a prompt excerpt and
+`preview_url`:
+
+```ts
+let cursor: string | undefined;
+do {
+  const page = await clipia.queue.list({ type: "video", status: "COMPLETED", limit: 20, cursor });
+  for (const item of page.data) console.log(item.request_id, item.preview_url);
+  cursor = page.next_cursor ?? undefined;
+} while (cursor);
+```
 
 ### Models, cost estimate and account
 
@@ -174,6 +191,29 @@ const track = await clipia.subscribe("suno-v6", {
   input: { prompt: "calm piano, warm strings, no vocals", instrumental: true },
 });
 console.log(track.output?.audio?.url);
+```
+
+### Avatars
+
+A reusable character of the Avatars section: Clipia makes a portrait and a
+character sheet once, then every work keeps the person's look. Photos only of the
+user or of an adult who allowed it — pass both consent flags after the user
+confirmed them. A test key reads and estimates, but does not create or change
+avatars.
+
+```ts
+const price = await clipia.avatars.estimate({ name: "Mira", description: "A red-haired woman of about 30" });
+const avatar = await clipia.avatars.create({ name: "Mira", description: "A red-haired woman of about 30" });
+
+// Wait on the server (up to 30 s per call) until the portrait and sheet are ready.
+let card = await clipia.avatars.get(avatar.avatar_id, { waitSeconds: 30 });
+while (card.status === "creating") card = await clipia.avatars.get(avatar.avatar_id, { waitSeconds: 30 });
+
+const work = await clipia.avatars.generate(avatar.avatar_id, {
+  kind: "photo",
+  location_text: "a cozy cafe by the window",
+});
+const result = await clipia.queue.result(work.request_id!); // 202 → poll until COMPLETED
 ```
 
 ## Idempotency and retries
@@ -283,6 +323,7 @@ try {
 | 402  | `insufficient_credits`                          | not enough credits — top up                                |
 | 402  | `subscription_required`                         | an active subscription is required — top-up does not help |
 | 402  | `insufficient_quota`                            | the request doesn't fit the key's budget                   |
+| 402  | `cost_exceeds_limit`                            | the cost is above `maxCredits`; nothing started or charged (`cost` in the error body) |
 | 403  | `insufficient_scope`                            | key lacks the required scope                               |
 | 404  | `not_found`                                     | unknown `request_id` / model; `err.message` says which     |
 | 409  | `idempotency_key_reuse` / `request_in_progress` | key reused with another body / first attempt still running |
@@ -345,14 +386,25 @@ import {
 
 const clipia = createClient({ apiKey, baseUrl?, fetch?, maxRetries?, retryDelayMs?, timeoutMs? });
 
-clipia.queue.submit(model, { input, webhookUrl?, idempotencyKey?, signal? });
+clipia.queue.submit(model, { input, webhookUrl?, idempotencyKey?, maxCredits?, signal? });
 clipia.queue.status(requestId, signal?);
 clipia.queue.result(requestId, signal?);
+clipia.queue.list({ type?, status?, limit?, cursor?, signal? });
 clipia.subscribe(model, { input, onQueueUpdate?, pollIntervalMs?, timeoutMs?, ... });
 clipia.models.list(signal?);
 clipia.models.get(slug, signal?);
 clipia.models.estimate(slug, input, signal?);
 clipia.account.get(signal?);
+clipia.avatars.list(signal?);
+clipia.avatars.create(body, { idempotencyKey?, maxCredits?, signal? });
+clipia.avatars.estimate(body, signal?);
+clipia.avatars.get(avatarId, { waitSeconds?, waitFor?, includeOptions?, assetKind?, limit?, offset?, signal? });
+clipia.avatars.update(avatarId, { name } | { voice_id } | { portrait_asset_id }, signal?);
+clipia.avatars.delete(avatarId, { confirmName, deletePhotos?, signal? });
+clipia.avatars.generate(avatarId, { kind, ... }, { idempotencyKey?, maxCredits?, signal? });
+clipia.avatars.estimateGenerate(avatarId, { kind, ... }, signal?);
+clipia.avatars.addWardrobeItem({ kind, label?, image_url }, signal?);
+clipia.avatars.removeWardrobeItem(wardrobeItemId, signal?);
 ```
 
 ## Using Clipia via MCP (Claude Code / Cursor)

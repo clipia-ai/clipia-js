@@ -2,6 +2,29 @@
 
 ## 1.6.0 — Unreleased
 
+- `queue.list({ type?, status?, limit?, cursor? })` — own generations of the
+  key's account, newest first (`GET /v1/requests`, scope `read`). Each entry has
+  the result fields of `queue.result` plus `media_kind`, a prompt excerpt and
+  `preview_url`; follow `next_cursor` until it is `null`. New types
+  `RequestList`, `RequestListItem`, `ListRequestsOptions`, `RequestListType`.
+- `clipia.avatars` — avatars of the Avatars section (`/v1/avatars`, the same
+  logic as the MCP avatar tools): `list`, `create` (1–4 photos with consent or a
+  description), `estimate`, `get` (card, server-side wait, section catalog),
+  `update` (one change: name, voice or portrait), `delete` (with the exact
+  name), `generate` (photoshoot, photo, look, video, talking, motion, portrait,
+  character sheet; read each `request_id` with `queue.result`),
+  `estimateGenerate`, `addWardrobeItem`, `removeWardrobeItem`. Paid calls send
+  one `Idempotency-Key` per call (pass `idempotencyKey` to retry safely) and
+  keep it on a thrown `ClipiaApiError`.
+- `queue.submit` / `subscribe` accept `maxCredits`, the spending limit of the
+  call in credits (sent as `max_credits`). When the estimated cost — the price
+  `models.estimate` returns — is above it, the API answers
+  `402 cost_exceeds_limit`: nothing is started or charged, and the error body
+  carries `cost` and `max_credits`. `"cost_exceeds_limit"` joined
+  `ApiErrorCode`. The key budget and balance checks still apply.
+  `avatars.create` and `avatars.generate` take the same `maxCredits` in their
+  options, checked against the section quote of `avatars.estimate` /
+  `estimateGenerate`.
 - Every HTTP request now has a timeout: `timeoutMs` in `createClient({...})`, an
   integer from `0` to `2147483647`, default `60_000` (60 s for connect, headers
   and body together), `0` disables it. A stalled request surfaces as

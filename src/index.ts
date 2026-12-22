@@ -22,9 +22,27 @@ import type {
   Account,
   AnyModelDetail,
   ApiErrorEnvelope,
+  AvatarCallOptions,
+  AvatarCard,
+  AvatarChanged,
+  AvatarCreated,
+  AvatarCreateRequest,
+  AvatarDeleted,
+  AvatarEstimate,
+  AvatarGenerateEstimate,
+  AvatarGenerateRequest,
+  AvatarGenerateResponse,
+  AvatarGetOptions,
+  AvatarList,
+  AvatarUpdateRequest,
+  AvatarWardrobeItemAdded,
+  AvatarWardrobeItemRemoved,
+  AvatarWardrobeItemRequest,
   EstimateResponse,
   GenerationInput,
+  ListRequestsOptions,
   ModelList,
+  RequestList,
   ResultResponse,
   StatusResponse,
   SubmitOptions,
@@ -303,6 +321,11 @@ export interface ClipiaClient {
     submit(model: string, options: SubmitOptions): Promise<SubmitResponse>;
     status(requestId: string, signal?: AbortSignal): Promise<StatusResponse>;
     result(requestId: string, signal?: AbortSignal): Promise<ResultResponse>;
+    /**
+     * Own generations of the key's account, newest first (`GET /v1/requests`,
+     * scope `read`). Follow `next_cursor` until it is `null`.
+     */
+    list(options?: ListRequestsOptions): Promise<RequestList>;
   };
   subscribe(model: string, options: SubscribeOptions): Promise<ResultResponse>;
   models: {
@@ -317,6 +340,46 @@ export interface ClipiaClient {
   };
   account: {
     get(signal?: AbortSignal): Promise<Account>;
+  };
+  /** Avatars of the Avatars section (`/v1/avatars`, #6655). */
+  avatars: {
+    list(signal?: AbortSignal): Promise<AvatarList>;
+    /** Create an avatar from 1–4 photos (with consent) or a description; spends credits. */
+    create(body: AvatarCreateRequest, options?: AvatarCallOptions): Promise<AvatarCreated>;
+    /** Price of `create` (portrait plus character sheet); creates and charges nothing. */
+    estimate(body: AvatarCreateRequest, signal?: AbortSignal): Promise<AvatarEstimate>;
+    get(avatarId: string, options?: AvatarGetOptions): Promise<AvatarCard>;
+    /** One change per call: `name`, `voice_id` or `portrait_asset_id`. */
+    update(
+      avatarId: string,
+      body: AvatarUpdateRequest,
+      signal?: AbortSignal,
+    ): Promise<AvatarChanged>;
+    /** Delete for good; `confirmName` must equal the avatar's name. */
+    delete(
+      avatarId: string,
+      options: { confirmName: string; deletePhotos?: boolean; signal?: AbortSignal },
+    ): Promise<AvatarDeleted>;
+    /** Start works with a ready avatar; read each `request_id` with `queue.result`. */
+    generate(
+      avatarId: string,
+      body: AvatarGenerateRequest,
+      options?: AvatarCallOptions,
+    ): Promise<AvatarGenerateResponse>;
+    /** Price of `generate`; starts and charges nothing. */
+    estimateGenerate(
+      avatarId: string,
+      body: AvatarGenerateRequest,
+      signal?: AbortSignal,
+    ): Promise<AvatarGenerateEstimate>;
+    addWardrobeItem(
+      body: AvatarWardrobeItemRequest,
+      signal?: AbortSignal,
+    ): Promise<AvatarWardrobeItemAdded>;
+    removeWardrobeItem(
+      wardrobeItemId: string,
+      signal?: AbortSignal,
+    ): Promise<AvatarWardrobeItemRemoved>;
   };
 }
 
@@ -374,7 +437,7 @@ export function createClient(config: ClientConfig): ClipiaClient {
   async function request<T>(
     path: string,
     init: {
-      method: 'GET' | 'POST';
+      method: 'GET' | 'POST' | 'PATCH' | 'DELETE';
       body?: unknown;
       headers?: Record<string, string>;
       signal?: AbortSignal;
@@ -479,6 +542,7 @@ export function createClient(config: ClientConfig): ClipiaClient {
       const idempotencyKey = options.idempotencyKey ?? generateUuid();
       const body: Record<string, unknown> = { input: options.input };
       if (options.webhookUrl) body.webhook_url = options.webhookUrl;
+      if (options.maxCredits !== undefined) body.max_credits = options.maxCredits;
 
       let attempt = 0;
       let inProgressAttempt = 0;
@@ -545,6 +609,20 @@ export function createClient(config: ClientConfig): ClipiaClient {
       }
       return { ...data, pending: false };
     },
+
+    async list(options = {}) {
+      const params = new URLSearchParams();
+      if (options.type !== undefined) params.set('type', options.type);
+      if (options.status !== undefined) params.set('status', options.status);
+      if (options.limit !== undefined) params.set('limit', String(options.limit));
+      if (options.cursor !== undefined) params.set('cursor', options.cursor);
+      const query = params.toString();
+      const { data } = await request<RequestList>(
+        query ? `/v1/requests?${query}` : '/v1/requests',
+        { method: 'GET', signal: options.signal },
+      );
+      return data;
+    },
   };
 
   async function subscribe(
@@ -559,6 +637,7 @@ export function createClient(config: ClientConfig): ClipiaClient {
       input: options.input,
       webhookUrl: options.webhookUrl,
       idempotencyKey: options.idempotencyKey,
+      maxCredits: options.maxCredits,
       signal,
     });
 
@@ -669,5 +748,130 @@ export function createClient(config: ClientConfig): ClipiaClient {
     },
   };
 
-  return { queue, subscribe, models, account };
+  /** A paid avatar call: one `Idempotency-Key` per call, attached to a thrown error. */
+  async function paidAvatarCall<T>(
+    path: string,
+    body: unknown,
+    options: AvatarCallOptions | undefined,
+  ): Promise<T> {
+    const idempotencyKey = options?.idempotencyKey ?? generateUuid();
+    // #5943: предел трат вызова — полем тела, как у `queue.submit`.
+    const payload =
+      options?.maxCredits !== undefined
+        ? { ...(body as Record<string, unknown>), max_credits: options.maxCredits }
+        : body;
+    try {
+      const { data } = await request<T>(path, {
+        method: 'POST',
+        body: payload,
+        headers: { 'Idempotency-Key': idempotencyKey },
+        signal: options?.signal,
+      });
+      return data;
+    } catch (err) {
+      if (err instanceof ClipiaApiError) err.idempotencyKey = idempotencyKey;
+      throw err;
+    }
+  }
+
+  const avatarPath = (avatarId: string) => `/v1/avatars/${encodeURIComponent(avatarId)}`;
+  const requireObject = (method: string, body: unknown) => {
+    if (typeof body !== 'object' || body === null) {
+      throw new TypeError(`avatars.${method}: a body object is required.`);
+    }
+  };
+
+  const avatars: ClipiaClient['avatars'] = {
+    async list(signal) {
+      const { data } = await request<AvatarList>('/v1/avatars', { method: 'GET', signal });
+      return data;
+    },
+    async create(body, options) {
+      requireObject('create', body);
+      return paidAvatarCall<AvatarCreated>('/v1/avatars', body, options);
+    },
+    async estimate(body, signal) {
+      requireObject('estimate', body);
+      const { data } = await request<AvatarEstimate>('/v1/avatars/estimate', {
+        method: 'POST',
+        body,
+        signal,
+      });
+      return data;
+    },
+    async get(avatarId, options = {}) {
+      const query = new URLSearchParams();
+      if (options.waitSeconds !== undefined) query.set('wait_seconds', String(options.waitSeconds));
+      if (options.waitFor !== undefined) query.set('wait_for', options.waitFor);
+      if (options.includeOptions !== undefined) {
+        query.set('include_options', String(options.includeOptions));
+      }
+      if (options.assetKind !== undefined) query.set('asset_kind', options.assetKind);
+      if (options.limit !== undefined) query.set('limit', String(options.limit));
+      if (options.offset !== undefined) query.set('offset', String(options.offset));
+      const search = query.toString();
+      const { data } = await request<AvatarCard>(
+        `${avatarPath(avatarId)}${search ? `?${search}` : ''}`,
+        { method: 'GET', signal: options.signal },
+      );
+      return data;
+    },
+    async update(avatarId, body, signal) {
+      requireObject('update', body);
+      const { data } = await request<AvatarChanged>(avatarPath(avatarId), {
+        method: 'PATCH',
+        body,
+        signal,
+      });
+      return data;
+    },
+    async delete(avatarId, options) {
+      if (!options || typeof options.confirmName !== 'string' || !options.confirmName) {
+        throw new TypeError("avatars.delete: `confirmName` (the avatar's exact name) is required.");
+      }
+      const query = new URLSearchParams({ confirm_name: options.confirmName });
+      if (options.deletePhotos !== undefined) {
+        query.set('delete_photos', String(options.deletePhotos));
+      }
+      const { data } = await request<AvatarDeleted>(`${avatarPath(avatarId)}?${query}`, {
+        method: 'DELETE',
+        signal: options.signal,
+      });
+      return data;
+    },
+    async generate(avatarId, body, options) {
+      requireObject('generate', body);
+      return paidAvatarCall<AvatarGenerateResponse>(
+        `${avatarPath(avatarId)}/generate`,
+        body,
+        options,
+      );
+    },
+    async estimateGenerate(avatarId, body, signal) {
+      requireObject('estimateGenerate', body);
+      const { data } = await request<AvatarGenerateEstimate>(
+        `${avatarPath(avatarId)}/generate/estimate`,
+        { method: 'POST', body, signal },
+      );
+      return data;
+    },
+    async addWardrobeItem(body, signal) {
+      requireObject('addWardrobeItem', body);
+      const { data } = await request<AvatarWardrobeItemAdded>('/v1/avatars/wardrobe', {
+        method: 'POST',
+        body,
+        signal,
+      });
+      return data;
+    },
+    async removeWardrobeItem(wardrobeItemId, signal) {
+      const { data } = await request<AvatarWardrobeItemRemoved>(
+        `/v1/avatars/wardrobe/${encodeURIComponent(wardrobeItemId)}`,
+        { method: 'DELETE', signal },
+      );
+      return data;
+    },
+  };
+
+  return { queue, subscribe, models, account, avatars };
 }

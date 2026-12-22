@@ -139,6 +139,33 @@ describe('queue.submit', () => {
     });
   });
 
+  it('#5943: maxCredits goes as max_credits; 402 cost_exceeds_limit is not retried', async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(402, {
+        error: {
+          type: 'billing_error',
+          code: 'cost_exceeds_limit',
+          message: 'The estimated cost is 30 credits, above max_credits 10. Nothing was started or charged.',
+          cost: 30,
+          max_credits: 10,
+        },
+      }),
+    );
+
+    const error = await client.queue
+      .submit('seedance-2-fast-t2v', { input: { prompt: 'x' }, maxCredits: 10 })
+      .catch((caught: unknown) => caught);
+
+    expect(JSON.parse(callArgs().init.body as string)).toEqual({
+      input: { prompt: 'x' },
+      max_credits: 10,
+    });
+    expect(error).toBeInstanceOf(ClipiaApiError);
+    expect((error as ClipiaApiError).status).toBe(402);
+    expect((error as ClipiaApiError).code).toBe('cost_exceeds_limit');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   it('rejects when input is not an object', async () => {
     // @ts-expect-error intentionally invalid
     await expect(client.queue.submit('m', {})).rejects.toThrow(TypeError);
@@ -588,6 +615,65 @@ describe('queue.result', () => {
   });
 });
 
+describe('queue.list', () => {
+  it('hits /v1/requests without a query by default', async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(200, { object: 'list', data: [], has_more: false, next_cursor: null }),
+    );
+    const page = await client.queue.list();
+    expect(page).toEqual({ object: 'list', data: [], has_more: false, next_cursor: null });
+    expect(callArgs().url).toBe(`${BASE_URL}/v1/requests`);
+    expect(callArgs().init.method).toBe('GET');
+  });
+
+  it('passes filters, limit and cursor as query parameters', async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(200, {
+        object: 'list',
+        data: [
+          {
+            request_id: 'req-1',
+            status: 'COMPLETED',
+            media_kind: 'video',
+            model: 'seedance-2-fast-i2v',
+            prompt: 'A fox in the snow',
+            preview_url: 'https://media.clipia.ai/works/a-thumb.jpg',
+            output: { video: { url: 'https://media.clipia.ai/works/a.mp4' } },
+            cost: 23,
+            created_at: '2026-06-01T12:00:00.000Z',
+            completed_at: '2026-06-01T12:00:42.000Z',
+          },
+        ],
+        has_more: true,
+        next_cursor: 'abc_-1',
+      }),
+    );
+    const page = await client.queue.list({
+      type: 'video',
+      status: 'COMPLETED',
+      limit: 5,
+      cursor: 'prev_cursor-1',
+    });
+    expect(page.data[0]?.request_id).toBe('req-1');
+    expect(page.next_cursor).toBe('abc_-1');
+    expect(callArgs().url).toBe(
+      `${BASE_URL}/v1/requests?type=video&status=COMPLETED&limit=5&cursor=prev_cursor-1`,
+    );
+  });
+
+  it('surfaces 403 insufficient_scope as ClipiaApiError', async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(403, {
+        error: { type: 'permission_error', code: 'insufficient_scope', message: 'scope read' },
+      }),
+    );
+    const err = await client.queue.list().catch((e) => e);
+    expect(err).toBeInstanceOf(ClipiaApiError);
+    expect(err.status).toBe(403);
+    expect(err.code).toBe('insufficient_scope');
+  });
+});
+
 describe('models.estimate', () => {
   it('POSTs /v1/models/{slug}/estimate with the input and returns credits', async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(200, { credits: 12 }));
@@ -649,6 +735,20 @@ describe('subscribe', () => {
     expect(updates).toEqual(['IN_QUEUE', 'IN_QUEUE', 'IN_PROGRESS', 'COMPLETED']);
     // submit + 3 status + result = 5 calls.
     expect(fetchMock).toHaveBeenCalledTimes(5);
+  });
+
+  it('#5943: forwards maxCredits to the submit body', async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        jsonResponse(200, { request_id: 'req-m', status: 'COMPLETED', status_url: '', response_url: '' }),
+      )
+      .mockResolvedValueOnce(jsonResponse(200, { request_id: 'req-m', status: 'COMPLETED' }))
+      .mockResolvedValueOnce(jsonResponse(200, { request_id: 'req-m', status: 'COMPLETED', cost: 2 }));
+
+    await client.subscribe('nano-banana-2', { input: { prompt: 'cat' }, maxCredits: 7, pollIntervalMs: 1 });
+
+    const submitInit = fetchMock.mock.calls[0]?.[1] as RequestInit;
+    expect(JSON.parse(submitInit.body as string)).toEqual({ input: { prompt: 'cat' }, max_credits: 7 });
   });
 
   it('fetches the result even when terminal status is FAILED', async () => {
@@ -1043,5 +1143,97 @@ describe('URL encoding & idempotency key generation', () => {
       client.queue.submit('m', { input: { prompt: 'x' } }),
     ).rejects.toThrow(/Secure crypto .* is not available/);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('avatars (#6655)', () => {
+  const AVATAR = '3f0c9a52-7d1e-4b8a-9c2f-5e6d7a8b9c01';
+
+  it('create sends an auto Idempotency-Key and the body as is; estimate has no key', async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(200, { avatar_id: AVATAR, status: 'creating', cost_credits: 20 }),
+    );
+    const body = { name: 'Mira', description: 'A red-haired woman of about 30' };
+    const created = await client.avatars.create(body);
+    expect(created.avatar_id).toBe(AVATAR);
+    const { url, init } = callArgs();
+    expect(url).toBe(`${BASE_URL}/v1/avatars`);
+    expect(init.method).toBe('POST');
+    expect(JSON.parse(init.body as string)).toEqual(body);
+    const headers = init.headers as Record<string, string>;
+    expect(headers['Idempotency-Key']).toMatch(/^[0-9a-f-]{36}$/);
+
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { credits: 45 }));
+    await client.avatars.estimate(body);
+    const estimate = callArgs(1);
+    expect(estimate.url).toBe(`${BASE_URL}/v1/avatars/estimate`);
+    expect((estimate.init.headers as Record<string, string>)['Idempotency-Key']).toBeUndefined();
+  });
+
+  it('#5943: maxCredits goes as max_credits in create and generate bodies', async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { avatar_id: AVATAR, cost_credits: 20 }));
+    const body = { name: 'Mira', description: 'A red-haired woman of about 30' };
+    await client.avatars.create(body, { maxCredits: 50 });
+    expect(JSON.parse(callArgs().init.body as string)).toEqual({ ...body, max_credits: 50 });
+    expect(body).toEqual({ name: 'Mira', description: 'A red-haired woman of about 30' });
+
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { status: 'started', request_ids: [] }));
+    await client.avatars.generate(AVATAR, { kind: 'photo' }, { maxCredits: 12 });
+    expect(JSON.parse(callArgs(1).init.body as string)).toEqual({ kind: 'photo', max_credits: 12 });
+  });
+
+  it('get passes the card query; update is a PATCH; delete needs confirmName', async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { avatar_id: AVATAR, assets: [] }));
+    await client.avatars.get(AVATAR, { waitSeconds: 20, includeOptions: true, limit: 5 });
+    expect(callArgs().url).toBe(
+      `${BASE_URL}/v1/avatars/${AVATAR}?wait_seconds=20&include_options=true&limit=5`,
+    );
+
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { action: 'rename', avatar: {} }));
+    await client.avatars.update(AVATAR, { name: 'Anna Smith' });
+    expect(callArgs(1).init.method).toBe('PATCH');
+    expect(JSON.parse(callArgs(1).init.body as string)).toEqual({ name: 'Anna Smith' });
+
+    // @ts-expect-error confirmName is required
+    await expect(client.avatars.delete(AVATAR, {})).rejects.toThrow(TypeError);
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { action: 'delete', deleted: true }));
+    await client.avatars.delete(AVATAR, { confirmName: 'Anna Smith', deletePhotos: false });
+    expect(callArgs(2).url).toBe(
+      `${BASE_URL}/v1/avatars/${AVATAR}?confirm_name=Anna+Smith&delete_photos=false`,
+    );
+    expect(callArgs(2).init.method).toBe('DELETE');
+  });
+
+  it('generate keeps an explicit key on the thrown error; estimateGenerate posts to /estimate', async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(402, {
+        error: { type: 'billing_error', code: 'insufficient_credits', message: 'Top up' },
+      }),
+    );
+    const error = await client.avatars
+      .generate(AVATAR, { kind: 'photoshoot', pack_id: 'blogger' }, { idempotencyKey: 'k-1' })
+      .catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(ClipiaApiError);
+    expect((error as ClipiaApiError).idempotencyKey).toBe('k-1');
+    expect(callArgs().url).toBe(`${BASE_URL}/v1/avatars/${AVATAR}/generate`);
+    expect((callArgs().init.headers as Record<string, string>)['Idempotency-Key']).toBe('k-1');
+
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { kind: 'talking', credits: null }));
+    const estimate = await client.avatars.estimateGenerate(AVATAR, {
+      kind: 'talking',
+      audio_url: 'https://example.com/voice.wav',
+    });
+    expect(estimate.credits).toBeNull();
+    expect(callArgs(1).url).toBe(`${BASE_URL}/v1/avatars/${AVATAR}/generate/estimate`);
+  });
+
+  it('wardrobe: add is a POST, remove is a DELETE by id', async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { action: 'add_wardrobe_item' }));
+    await client.avatars.addWardrobeItem({ kind: 'outfit', image_url: 'https://example.com/c.jpg' });
+    expect(callArgs().url).toBe(`${BASE_URL}/v1/avatars/wardrobe`);
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { action: 'remove_wardrobe_item' }));
+    await client.avatars.removeWardrobeItem('item-1');
+    expect(callArgs(1).url).toBe(`${BASE_URL}/v1/avatars/wardrobe/item-1`);
+    expect(callArgs(1).init.method).toBe('DELETE');
   });
 });

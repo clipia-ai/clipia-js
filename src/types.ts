@@ -48,6 +48,13 @@ export interface SubmitOptions {
   /** Optional URL to receive a POST webhook when the generation completes. */
   webhookUrl?: string;
   /**
+   * Spending limit of this call in credits (a whole number from 1). When the
+   * estimated cost — the same price `models.estimate` returns — is above it,
+   * the API answers `402 cost_exceeds_limit` and starts and charges nothing.
+   * The key budget and balance checks still apply.
+   */
+  maxCredits?: number;
+  /**
    * Idempotency key (UUID v4). Generated once per call when omitted; every
    * internal retry of that call reuses it, so a transient failure never
    * enqueues or charges twice. Pass your own key to make *your* retries
@@ -212,6 +219,54 @@ export interface ResultResponse {
   warnings?: InputWarning[];
 }
 
+/** `type` filter of {@link ListRequestsOptions}: `image` includes upscales, `music` is audio of music models. */
+export type RequestListType = "image" | "video" | "audio" | "music";
+
+/** Filters and page of `GET /v1/requests` (all optional). */
+export interface ListRequestsOptions {
+  type?: RequestListType;
+  status?: GenerationStatus;
+  /** Page size, 1–50 (default 20). */
+  limit?: number;
+  /** `next_cursor` of the previous page, as is. */
+  cursor?: string;
+  signal?: AbortSignal;
+}
+
+/**
+ * One entry of `GET /v1/requests`: the fields of {@link ResultResponse} at the
+ * time of the call plus `media_kind`, a prompt excerpt and `preview_url`.
+ */
+export interface RequestListItem {
+  request_id: string;
+  status: GenerationStatus;
+  /** `image`, `video`, `audio`, `compose` or `presentation`. */
+  media_kind: string | null;
+  model: string;
+  /** Start of the prompt, up to 200 characters, whitespace collapsed. */
+  prompt: string;
+  /** First image of the result or the video thumbnail; `null` until there is a result and for audio. */
+  preview_url: string | null;
+  output: GenerationOutput;
+  cost: number;
+  created_at: string;
+  completed_at: string | null;
+  /** Only while `IN_QUEUE` / `IN_PROGRESS`. */
+  stage?: string;
+  /** Only for `FAILED`. */
+  error?: ResultError;
+  warnings?: InputWarning[];
+}
+
+/** Response of `GET /v1/requests`: own generations, newest first. */
+export interface RequestList {
+  object: "list";
+  data: RequestListItem[];
+  has_more: boolean;
+  /** Pass as `cursor` for the next page; `null` on the last page. */
+  next_cursor: string | null;
+}
+
 /** Pricing summary in the model catalog. */
 export interface ModelPricing {
   /** Reference quote; absent when authoritative pricing is unavailable. */
@@ -349,6 +404,268 @@ export interface Account {
   usage_30d: { requests: number; credits_spent: number };
 }
 
+// ==================== Avatars (#6655) ====================
+
+/** Status of an avatar: `creating` while its portrait and character sheet are made. */
+export type AvatarStatus = "ready" | "creating" | "failed";
+
+/** An avatar of the Avatars section (`GET /v1/avatars`). */
+export interface Avatar {
+  avatar_id: string;
+  name: string;
+  status: AvatarStatus;
+  has_character_sheet: boolean;
+  preview_url: string | null;
+  source: "photo" | "description";
+  avatar_url: string;
+  updated_at: string;
+}
+
+/** Response of `GET /v1/avatars`. */
+export interface AvatarList {
+  avatars: Avatar[];
+}
+
+/**
+ * Body of `POST /v1/avatars` and `POST /v1/avatars/estimate`: 1–4 photos with
+ * both consent flags confirmed by the user, or a `description` of a fictional
+ * adult character — not both.
+ */
+export interface AvatarCreateRequest {
+  name: string;
+  photo_urls?: string[];
+  description?: string;
+  rights_confirmed?: boolean;
+  adult_confirmed?: boolean;
+}
+
+/** Response of `POST /v1/avatars`. */
+export interface AvatarCreated extends Avatar {
+  model: string;
+  /** Charged by this call (the portrait); 0 on a replay. */
+  cost_credits: number;
+  /** The character sheet starts by itself when the portrait is ready, up to this sum. */
+  follow_up_cost_credits: number;
+  replayed?: boolean;
+}
+
+/** Response of `POST /v1/avatars/estimate`. */
+export interface AvatarEstimate {
+  /** Portrait plus character sheet. */
+  credits: number;
+  cost_credits: number;
+  follow_up_cost_credits: number;
+  model: string;
+}
+
+/** Query of `GET /v1/avatars/{avatar_id}`. */
+export interface AvatarGetOptions {
+  /** Wait up to this many seconds (0–30) while the avatar is being created. */
+  waitSeconds?: number;
+  waitFor?: "avatar" | "operations";
+  /** Also return `options`: the Avatars section catalog. */
+  includeOptions?: boolean;
+  assetKind?:
+    | "portrait"
+    | "sheet"
+    | "motion-frame"
+    | "look"
+    | "photo"
+    | "video"
+    | "talking"
+    | "animation";
+  limit?: number;
+  offset?: number;
+  signal?: AbortSignal;
+}
+
+/** An image or video of the avatar in its card. */
+export interface AvatarAsset {
+  asset_id: string;
+  kind: string;
+  media_type: "image" | "video";
+  url: string;
+  preview_url: string;
+  label: string | null;
+  model: string;
+  created_at: string;
+  selected?: true;
+  favorite?: true;
+  outdated?: true;
+}
+
+/** Response of `GET /v1/avatars/{avatar_id}` (the fields of MCP `get_avatar`). */
+export interface AvatarCard {
+  avatar_id: string;
+  name: string;
+  status: AvatarStatus;
+  source: "photo" | "description";
+  description: string | null;
+  voice: { voice_id: string; label: string; own?: true } | null;
+  avatar_url: string;
+  created_at: string;
+  updated_at: string;
+  portrait: { asset_id: string; url: string; preview_url: string } | null;
+  character_sheet: {
+    asset_id: string;
+    url: string;
+    preview_url: string;
+  } | null;
+  full_body: { asset_id: string; url: string; preview_url: string } | null;
+  assets: AvatarAsset[];
+  assets_total: number;
+  offset: number;
+  truncated: boolean;
+  next_offset?: number;
+  running_operations: number;
+  operations: Array<{
+    operation_id: string;
+    kind: string;
+    status: "running" | "failed";
+    created_at: string;
+    error_code?: string;
+  }>;
+  /** The Avatars section catalog, with `includeOptions`. */
+  options?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+/** Body of `PATCH /v1/avatars/{avatar_id}`: exactly one field per request. */
+export type AvatarUpdateRequest =
+  | { name: string }
+  | { voice_id: string }
+  | { portrait_asset_id: string };
+
+/** Response of `PATCH /v1/avatars/{avatar_id}`. */
+export interface AvatarChanged {
+  action: "rename" | "set_voice" | "select_portrait";
+  avatar: Record<string, unknown>;
+}
+
+/** Response of `DELETE /v1/avatars/{avatar_id}`. */
+export interface AvatarDeleted {
+  action: "delete";
+  deleted: true;
+  avatar_id: string;
+  name: string;
+  photos_deleted: boolean;
+}
+
+/** Body of `POST /v1/avatars/wardrobe`. */
+export interface AvatarWardrobeItemRequest {
+  kind: "outfit" | "location" | "product" | "pose" | "style";
+  label?: string;
+  image_url: string;
+}
+
+/** A saved item of My items. */
+export interface AvatarWardrobeItem {
+  wardrobe_item_id: string;
+  kind: string;
+  label: string | null;
+  image_url: string;
+  created_at: string;
+}
+
+/** Response of `POST /v1/avatars/wardrobe`. */
+export interface AvatarWardrobeItemAdded {
+  action: "add_wardrobe_item";
+  wardrobe_item: AvatarWardrobeItem;
+}
+
+/** Response of `DELETE /v1/avatars/wardrobe/{wardrobe_item_id}`. */
+export interface AvatarWardrobeItemRemoved {
+  action: "remove_wardrobe_item";
+  deleted: true;
+  wardrobe_item_id: string;
+}
+
+/** Kind of an avatar work (`POST /v1/avatars/{avatar_id}/generate`). */
+export type AvatarGenerateKind =
+  | "photoshoot"
+  | "photo"
+  | "look"
+  | "video"
+  | "talking"
+  | "motion"
+  | "portrait"
+  | "character_sheet";
+
+/**
+ * Body of `POST /v1/avatars/{avatar_id}/generate` and its `/estimate`: `kind`
+ * and its own fields (the same as MCP `avatar_generate`); open like
+ * `GenerationInput` — a field of another kind is rejected by the server.
+ */
+export interface AvatarGenerateRequest {
+  kind: AvatarGenerateKind;
+  model?: string;
+  source_asset_id?: string;
+  pack_id?: string;
+  prompt?: string;
+  script?: string;
+  audio_url?: string;
+  audio_request_id?: string;
+  motion_video_url?: string;
+  wardrobe_item_ids?: string[];
+  rights_confirmed?: boolean;
+  adult_confirmed?: boolean;
+  [key: string]: unknown;
+}
+
+/** One started (or earlier) work of the avatar. */
+export interface AvatarGenerateItem {
+  asset_id: string;
+  /** Read it with `queue.result` / `GET /v1/requests/{request_id}`. */
+  request_id: string | null;
+  status: "started" | "starting" | "failed";
+  scene_preset_id?: string;
+}
+
+/** Response of `POST /v1/avatars/{avatar_id}/generate`. */
+export interface AvatarGenerateResponse {
+  status: "started" | "partially_started";
+  avatar_id: string;
+  kind: AvatarGenerateKind;
+  model: string;
+  request_id: string | null;
+  request_ids: string[];
+  asset_ids: string[];
+  items: AvatarGenerateItem[];
+  cost_credits: number;
+  gift_credits?: number;
+  replayed?: boolean;
+  not_started?: Array<{ scene_preset_id?: string; reason: string }>;
+  avatar_url: string;
+}
+
+/** Options of the paid avatar calls (`avatars.create`, `avatars.generate`). */
+export interface AvatarCallOptions {
+  /**
+   * `Idempotency-Key` of this call (up to 255 characters). Default: a fresh
+   * UUID per call. Pass the same key to retry safely: the server returns the
+   * same avatar or works without charging again.
+   */
+  idempotencyKey?: string;
+  /**
+   * Spending limit of this call in credits (a whole number from 1), sent as
+   * `max_credits`. When the section quote — the price `avatars.estimate` /
+   * `avatars.estimateGenerate` returns — is above it, the API answers
+   * `402 cost_exceeds_limit` and creates, starts and charges nothing.
+   */
+  maxCredits?: number;
+  signal?: AbortSignal;
+}
+
+/** Response of `POST /v1/avatars/{avatar_id}/generate/estimate`. */
+export interface AvatarGenerateEstimate {
+  kind: AvatarGenerateKind;
+  model: string;
+  /** Credits from the balance; `null` when the cost depends on your file (audio or clip length). */
+  credits: number | null;
+  gift_credits?: number;
+  photos?: number;
+}
+
 /**
  * Error `type` categories returned by the API (`error.type`). The list is
  * open-ended on the wire — treat unknown values as `api_error`.
@@ -377,6 +694,7 @@ export type ApiErrorCode =
   | "invalid_api_key"
   | "insufficient_credits"
   | "subscription_required"
+  | "cost_exceeds_limit"
   | "insufficient_scope"
   | "not_found"
   | "model_not_found"
@@ -396,6 +714,10 @@ export interface ApiErrorEnvelope {
     type: ApiErrorType;
     code: ApiErrorCode;
     message: string;
+    /** `cost_exceeds_limit` only: the estimated cost of the call, in credits. */
+    cost?: number;
+    /** `cost_exceeds_limit` only: the `max_credits` the call was sent with. */
+    max_credits?: number;
   };
 }
 
