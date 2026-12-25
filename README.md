@@ -123,7 +123,8 @@ const { credits } = await clipia.models.estimate("seedance-2-fast-t2v", {
 console.log(`this will cost ${credits} credits`);
 
 const account = await clipia.account.get();
-console.log(account.balance.credits);
+console.log(account.balance.credits); // available to this key
+console.log(account.balance.api_credits); // API balance (live key): no subscription needed
 ```
 
 ### Ignored parameters (`warnings`)
@@ -320,8 +321,8 @@ try {
 | ---- | ----------------------------------------------- | ---------------------------------------------------------- |
 | 400  | `invalid_request`                               | invalid body/params; the reason (e.g. `webhook_url_invalid`) is in `err.message` |
 | 401  | `invalid_api_key`                               | missing/invalid/revoked key                                |
-| 402  | `insufficient_credits`                          | not enough credits — top up                                |
-| 402  | `subscription_required`                         | an active subscription is required — top-up does not help |
+| 402  | `insufficient_credits`                          | not enough credits — top up the API balance (`topup_url` in the error body) |
+| 402  | `subscription_required`                         | the subscription ended while the request was being processed; without one a key spends the API balance |
 | 402  | `insufficient_quota`                            | the request doesn't fit the key's budget                   |
 | 402  | `cost_exceeds_limit`                            | the cost is above `maxCredits`; nothing started or charged (`cost` in the error body) |
 | 403  | `insufficient_scope`                            | key lacks the required scope                               |

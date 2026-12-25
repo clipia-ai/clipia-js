@@ -397,10 +397,26 @@ export interface ModelDetail extends ModelSummary {
 /** `GET /v1/models/{slug}` returns either generation or text-model details. */
 export type AnyModelDetail = ModelDetail | LlmModelSummary;
 
+/** Balance of `GET /v1/account`. The optional fields come with a live key only. */
+export interface AccountBalance {
+  /**
+   * Credits available to this key. A live key with an active subscription:
+   * account credits and the API balance together; without a subscription: only
+   * the API balance.
+   */
+  credits: number;
+  /** Available API balance (topped up in the Developer Console, no subscription needed). */
+  api_credits?: number;
+  /** Available account credits; without an active subscription the key does not spend them. */
+  account_credits?: number;
+  /** `account_then_api`: account credits first, then the API balance; `api`: only the API balance. */
+  spend_order?: "account_then_api" | "api" | (string & {});
+}
+
 /** Response of `GET /v1/account`. */
 export interface Account {
   account_id: string;
-  balance: { credits: number };
+  balance: AccountBalance;
   usage_30d: { requests: number; credits_spent: number };
 }
 
@@ -682,7 +698,9 @@ export type ApiErrorType =
 /**
  * Machine-readable error codes (`error.code`). `concurrency_limit_exceeded`
  * and `rate_limit_exceeded` arrive as HTTP 429 with a `Retry-After` header;
- * `subscription_required` is a 402 that topping up does NOT fix.
+ * `insufficient_credits` is a 402 fixed by topping up the API balance (the
+ * address is in `topup_url`); `subscription_required` is a 402 for a
+ * subscription that ended while the request was being processed.
  *
  * The generation REST API does not send `model_not_found` or
  * `webhook_url_invalid` as `code`: an unknown model is `404 not_found` and an
@@ -718,6 +736,8 @@ export interface ApiErrorEnvelope {
     cost?: number;
     /** `cost_exceeds_limit` only: the `max_credits` the call was sent with. */
     max_credits?: number;
+    /** `insufficient_credits` only: where to top up the API balance. */
+    topup_url?: string;
   };
 }
 

@@ -52,6 +52,11 @@
   half and all of `min(base * 2 ** attempt, 30 000)` instead of the exact
   exponential value, so clients that failed together no longer retry together.
   `Retry-After` still wins when the server sends it.
+- Types: `Account.balance` is `AccountBalance` with the optional `api_credits`,
+  `account_credits` and `spend_order` of a live key, and `ApiErrorEnvelope`
+  gained `topup_url` — where to top up the API balance on
+  `402 insufficient_credits`. A live key works without a subscription on the API
+  balance.
 - Types: `queue_position` on `SubmitResponse` / `StatusResponse` marked
   `@deprecated` — the API always returns `0`; rely on `status` / `progress`.
 
